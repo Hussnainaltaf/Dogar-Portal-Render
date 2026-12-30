@@ -32,6 +32,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from app.core.deps import get_current_user
+from app.core.permissions import require_permission
 from app.models import User
 from app.services.arabic_translate import translate_to_arabic
 from app.services.passport_ocr import _TESSERACT_OK, extract_passport_data
@@ -101,7 +102,7 @@ def _install_hints() -> dict:
 
 
 @router.post("/passport")
-async def scan_passport(file: UploadFile = File(...), user: User = Depends(get_current_user)):
+async def scan_passport(file: UploadFile = File(...), user: User = Depends(require_permission("candidates:create", "candidates:edit", mode="any"))):
     """Upload a passport image (jpg / png / webp). Returns extracted fields
     ready for the Candidate wizard.
 
@@ -193,7 +194,7 @@ class TranslateRequest(BaseModel):
 
 
 @router.post("/translate-to-arabic")
-async def translate_endpoint(payload: TranslateRequest, user: User = Depends(get_current_user)):
+async def translate_endpoint(payload: TranslateRequest, user: User = Depends(require_permission("candidates:view"))):
     """Translate / transliterate English candidate fields into Saudi Arabic
     so the Saudi visa application form (Arabic columns) can be auto-filled.
 
