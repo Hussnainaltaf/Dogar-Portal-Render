@@ -14,11 +14,9 @@ GET    /api/tenants/_meta/current         -- info about the tenant resolved for 
 import os
 import uuid
 from typing import Optional
-
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy.orm import Session
-
 from app.core.branding_contract import _DEFAULT_FONT_KEY, ALLOWED_FONT_KEYS
 from app.core.deps import get_current_user
 from app.core.permissions import user_permissions
@@ -30,8 +28,32 @@ from app.services.tenant_service import (
     provision_tenant_db,
     slugify,
 )
-
 router = APIRouter()
+
+# Tenant branding assets live under data/tenants/<slug>/ (see _TENANT_ASSETS_ROOT
+# below). The content-hash version param appended to asset URLs comes from the
+# file on disk, so the hash is per-tenant by construction -- tenant A's logo
+# bytes can never mint tenant B's URL.
+import hashlib as _hashlib
+
+
+def _versioned_asset_url(slug: str, filename: str) -> str:
+    """Return /tenant-assets/<slug>/<file>?v=<12-hex content hash>.
+
+    Falls back to the plain path when the file is missing on disk (e.g. a
+    tenant row whose logo was never uploaded to this filesystem) so the URL
+    shape -- and the SPA's handling of it -- stays identical.
+    """
+    path = f"/tenant-assets/{slug}/{filename}"
+    try:
+        full = os.path.join(_TENANT_ASSETS_ROOT, slug, filename)
+        digest = _hashlib.sha256()
+        with open(full, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        return f"{path}?v={digest.hexdigest()[:12]}"
+    except OSError:
+        return path
 
 
 # -------- Schemas --------
@@ -168,10 +190,10 @@ def require_control_plane_super_admin(
 def _serialize(t: Tenant) -> dict:
     logo_url = None
     if t.logo_filename:
-        logo_url = f"/tenant-assets/{t.slug}/{t.logo_filename}"
+        logo_url = _versioned_asset_url(t.slug, t.logo_filename)
     letterhead_url = None
     if getattr(t, "letterhead_path", None):
-        letterhead_url = f"/tenant-assets/{t.slug}/{t.letterhead_path}"
+        letterhead_url = _versioned_asset_url(t.slug, t.letterhead_path)
     return {
         "id": t.id,
         "slug": t.slug,
@@ -735,10 +757,10 @@ def current_tenant_meta(request: Request):
         }
     logo_url = None
     if rt.logo_filename:
-        logo_url = f"/tenant-assets/{rt.slug}/{rt.logo_filename}"
+        logo_url = _versioned_asset_url(rt.slug, rt.logo_filename)
     letterhead_url = None
     if rt.letterhead_path:
-        letterhead_url = f"/tenant-assets/{rt.slug}/{rt.letterhead_path}"
+        letterhead_url = _versioned_asset_url(rt.slug, rt.letterhead_path)
     return {
         "is_default": False,
         "id": rt.id,

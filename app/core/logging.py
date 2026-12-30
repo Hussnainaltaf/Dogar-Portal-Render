@@ -69,8 +69,34 @@ def get_trace_id() -> str:
     return _trace_id_var.get(None) or str(uuid.uuid4())
 
 
+# Slow-request thresholds (owner backend-phase brief, 2026-12-31): anything
+# over 500ms is worth a WARN so it stands out in Render logs, and anything
+# over 2s is an ERROR. On the free Render plan the whole instance currently
+# sits at 1.7-6s even for /api/health, so these lines will be common until
+# the plan upgrade -- that is the point: the log makes the hosting floor
+# visible per-endpoint instead of guessed.
+SLOW_WARN_MS = 500.0
+SLOW_ERROR_MS = 2000.0
+
+
+def request_log_level(duration_ms: float) -> int:
+    """Log level for a finished request: ERROR >2000ms, WARN >500ms, else INFO."""
+    if duration_ms > SLOW_ERROR_MS:
+        return logging.ERROR
+    if duration_ms > SLOW_WARN_MS:
+        return logging.WARNING
+    return logging.INFO
+
+
 class RequestLoggingMiddleware(BaseHTTPMiddleware):
-    """Log every request with method, path, status, duration_ms, tenant, user_id, trace_id."""
+    """Log every request with method, path, status, duration_ms, tenant, user_id, trace_id.
+
+    Also stamps a ``Server-Timing: total;dur=<ms>`` header on every response
+    so latency is visible to clients/devtools without opening the logs.
+    Only the total is reported: a db/serialize split would need per-request
+    instrumentation hooks the sync SQLAlchemy handlers do not have, and a
+    fabricated split would be worse than none.
+    """
 
     async def dispatch(self, request: Request, call_next):
         start = time.perf_counter()
@@ -95,9 +121,11 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
 
         response = await call_next(request)
         duration_ms = round((time.perf_counter() - start) * 1000, 2)
+        response.headers["Server-Timing"] = f"total;dur={duration_ms:.2f}"
 
         log = logging.getLogger("dtc.request")
-        log.info(
+        log.log(
+            request_log_level(duration_ms),
             "%(method)s %(path)s → %(status)s %(duration_ms)sms",
             {
                 "method": request.method,

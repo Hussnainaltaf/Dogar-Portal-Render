@@ -377,8 +377,12 @@ class CsrfMiddleware(BaseHTTPMiddleware):
 # ---------------------------------------------------------------------------
 # PERFORMANCE MIDDLEWARE
 # ---------------------------------------------------------------------------
-# Gzip compression for everything > 500 bytes – cuts payloads ~70% for JSON lists
-app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
+# Gzip compression for everything > 1024 bytes – cuts payloads ~70% for JSON
+# lists. The threshold was 500 until the 2026-12-31 backend phase: below
+# ~1KB the CPU cost of compressing on the free-plan instance outweighs the
+# few hundred bytes saved, and every live endpoint measured already returns
+# well over 1KB except /api/health (157B, correctly left uncompressed).
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
 
 
 class CacheHeadersMiddleware(BaseHTTPMiddleware):
@@ -407,6 +411,16 @@ class CacheHeadersMiddleware(BaseHTTPMiddleware):
             # cache reuse the file while fresh but forces a conditional
             # re-check (ETag / Last-Modified) once it expires.
             response.headers.setdefault("Cache-Control", "public, max-age=86400, must-revalidate")
+        elif path.startswith("/tenant-assets/"):
+            # Per-tenant branding (logo/letterhead). URLs emitted by the API
+            # carry a content-hash ``?v=`` query (tenants._versioned_asset_url),
+            # so a changed logo gets a new URL and old ones can never be
+            # served stale -- which makes a 1h private cache safe. Private,
+            # not public: tenant branding is scoped to that tenant's portal
+            # copy and must not sit in a shared cache. Vary keeps shared
+            # caches from mixing Authorization-bearing variants.
+            response.headers.setdefault("Cache-Control", "private, max-age=3600")
+            response.headers.setdefault("Vary", "Origin, Authorization")
         elif path.startswith("/api/") and request.method == "GET":
             # Authenticated API reads must ALWAYS be revalidated.
             #
@@ -692,7 +706,7 @@ def _serve_spa_index(request: Request | None = None):
             # regardless of configuration. getattr with a default keeps a
             # tenant row from an un-migrated database from 500ing the shell.
             "fontKey": (getattr(tenant, "font_key", None) or "system"),
-            "logo": (f"/tenant-assets/{tenant.slug}/{tenant.logo_filename}"
+            "logo": (tenants_api._versioned_asset_url(tenant.slug, tenant.logo_filename)
                      if tenant.logo_filename else "/static/img/logo-sm.png"),
             "officeName": tenant.office_name or "",
             "subtitle": tenant.subtitle or "",
