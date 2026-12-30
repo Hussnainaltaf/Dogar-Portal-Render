@@ -128,9 +128,15 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         raise HTTPException(status_code=400, detail="Username or email is required")
 
     # Try username first, then email
+    # The email fallback is case-folded (func.lower on both sides): email
+    # addresses are case-insensitive, and rows seeded/created with mixed-case
+    # emails (e.g. "Admin@DogarTrading.com") must still match a lowercase
+    # sign-in attempt. The username lookup above stays exact -- usernames
+    # are identifiers, not mailboxes.
+    from sqlalchemy import func as _func
     user = (
         db.query(User).filter(User.username == identifier).first()
-        or db.query(User).filter(User.email == identifier).first()
+        or db.query(User).filter(_func.lower(User.email) == identifier.lower()).first()
     )
 
     def record(status: str):
@@ -215,6 +221,48 @@ def logout(response: Response):
     return {"ok": True}
 
 
+def _reset_base_url(request: Request) -> str:
+    """Canonical base for password-reset links (fe105ff P0-8 port).
+
+    Priority: validated ``PUBLIC_BASE_URL`` (new), then the legacy
+    validated ``APP_BASE_URL``. The request Host header is used ONLY
+    outside production and ONLY when it is on the configured host
+    allowlist -- in production an unconfigured base fails closed ("")
+    instead of trusting a client-supplied Host (Host-poisoning).
+    Returns "" when no trustworthy base exists; the caller then fails
+    the send closed without leaking whether the account exists.
+    """
+    from app.core.config import (
+        host_matches_allowlist,
+        parse_host_allowlist,
+        validate_public_base_url,
+    )
+
+    for _candidate in (
+        getattr(settings, "PUBLIC_BASE_URL", ""),
+        getattr(settings, "APP_BASE_URL", ""),
+    ):
+        try:
+            _base = validate_public_base_url(
+                _candidate, production=settings.is_production)
+        except ValueError:
+            continue
+        if _base:
+            return _base
+    if settings.is_production:
+        return ""
+    host = (request.headers.get("host") or "").strip()
+    if not host:
+        return ""
+    try:
+        _entries = parse_host_allowlist(settings.ALLOWED_HOSTS or "")
+        if _entries and not host_matches_allowlist(host, _entries):
+            return ""
+    except Exception:
+        return ""
+    return f"{request.url.scheme or 'http'}://{host}"
+
+
 @router.post("/forgot-password")
 @limiter.limit("5/minute")
 def forgot_password(payload: dict, request: Request, db: Session = Depends(get_tenant_db)):
@@ -290,9 +338,12 @@ def forgot_password(payload: dict, request: Request, db: Session = Depends(get_t
             import smtplib
             from email.mime.multipart import MIMEMultipart
             from email.mime.text import MIMEText
-            # Build absolute URL: use configured APP_BASE_URL (for proxy setups) or
-            # derive from the incoming request so the email link is always absolute.
-            base_url = (settings.APP_BASE_URL or str(request.base_url)).rstrip("/")
+            # Build absolute URL from the canonical configured base only
+            # (PUBLIC_BASE_URL, then APP_BASE_URL). Never trust the request
+            # Host in production (fe105ff P0-8 port); fail closed ("") there.
+            base_url = _reset_base_url(request)
+            if not base_url:
+                raise RuntimeError("no canonical PUBLIC_BASE_URL/APP_BASE_URL configured")
             reset_url = f"{base_url}/reset-password?token={token}"
             msg = MIMEMultipart("alternative")
             msg["Subject"] = "Password Reset — Dogar Trading Corporation Portal"

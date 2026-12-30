@@ -8,7 +8,8 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user
-from app.core.tenancy import get_tenant_db
+from app.core.permissions import require_permission, user_has_permission
+from app.core.tenancy import get_tenant_db, require_tenant_feature
 from app.models import User
 from app.services.dtcbot import answer, handle_uploaded_document
 from app.services.passport_ocr import extract_passport_data
@@ -49,7 +50,7 @@ def chat(payload: dict, db: Session = Depends(get_tenant_db), user: User = Depen
 
 
 @router.post("/data-entry")
-def data_entry(payload: dict, db: Session = Depends(get_tenant_db), user: User = Depends(get_current_user)):
+def data_entry(payload: dict, db: Session = Depends(get_tenant_db), user: User = Depends(require_permission("candidates:create", "candidates:edit", mode="any"))):
     """Direct compute-agent data entry.
 
     The UI (or chat) can POST either:
@@ -95,7 +96,7 @@ def data_entry(payload: dict, db: Session = Depends(get_tenant_db), user: User =
     return res
 
 
-@router.post("/upload")
+@router.post("/upload", dependencies=[Depends(require_tenant_feature("ai_ocr"))])
 async def chat_upload(
     file: UploadFile = File(...),
     auto_create: bool = True,
@@ -110,6 +111,13 @@ async def chat_upload(
     fall back to the legacy ``ocr_result`` response (just shows the
     extracted fields and a link to the manual form).
     """
+    # Route-level permission guard (defense in depth): auto-create needs
+    # candidates:create, read-only result needs candidates:view. The
+    # service layer also enforces this; the route check guarantees a
+    # zero-permission account is refused before any OCR work runs.
+    _needed = "candidates:create" if auto_create else "candidates:view"
+    if not user_has_permission(user, db, _needed):
+        raise HTTPException(403, f"Permission denied: {_needed} required")
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(400, "Only image files are accepted")
     content = await file.read()
