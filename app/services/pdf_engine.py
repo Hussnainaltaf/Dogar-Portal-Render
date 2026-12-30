@@ -294,7 +294,12 @@ def _register_fonts():
                 log.warning("register %s failed: %s", name, e)
 
 
-_register_fonts()
+# NOTE (2026-12-31 backend phase): font registration used to run at import
+# time, which parsed ~2.5MB of TTFs (DejaVuSans.ttf alone is 759,720 bytes)
+# on every process start -- including every test run and every cold boot --
+# even for requests that never generate a PDF. It is now lazy: _font_name()
+# (the single choke point every setFont call resolves through) registers on
+# first use. _FONTS_REGISTERED keeps it exactly-once.
 
 
 @lru_cache(maxsize=256)
@@ -307,6 +312,7 @@ def _font_name(bold: bool = False, italic: bool = False, text: str = "",
     - Otherwise, if custom_font_name is provided → custom_font_name.
     - Otherwise → Helvetica (built-in).
     """
+    _register_fonts()
     if prefer_arabic or _has_arabic(text):
         if bold and _FONT_FLAGS["noto_arabic_bold"]:
             return "NotoSansArabic-Bold"

@@ -128,9 +128,15 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         raise HTTPException(status_code=400, detail="Username or email is required")
 
     # Try username first, then email
+    # The email fallback is case-folded (func.lower on both sides): email
+    # addresses are case-insensitive, and rows seeded/created with mixed-case
+    # emails (e.g. "Admin@DogarTrading.com") must still match a lowercase
+    # sign-in attempt. The username lookup above stays exact -- usernames
+    # are identifiers, not mailboxes.
+    from sqlalchemy import func as _func
     user = (
         db.query(User).filter(User.username == identifier).first()
-        or db.query(User).filter(User.email == identifier).first()
+        or db.query(User).filter(_func.lower(User.email) == identifier.lower()).first()
     )
 
     def record(status: str):
