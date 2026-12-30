@@ -14,6 +14,7 @@ from pydantic import BaseModel
 
 from app.core.deps import get_current_user
 from app.core.metrics import record_ocr_validation
+from app.core.permissions import require_permission
 from app.models import User
 from app.services.ocr_service import validate_document
 
@@ -32,7 +33,7 @@ class OCRValidateOut(BaseModel):
 async def ocr_validate(
     request: Request,
     file: UploadFile = File(...),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_permission("candidates:view")),
 ):
     """Upload an image or PDF and run OCR validation.
 
