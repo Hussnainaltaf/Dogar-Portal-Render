@@ -83,8 +83,9 @@ async def upload_my_photo(
     user: User = Depends(get_current_user),
 ):
     """Upload a new profile photo for the current user. Stored under
-    /static/uploads/avatars/<userid>_<uuid>.<ext> and the URL is saved to
-    `users.photo`.
+    /static/uploads/avatars/<userid>_<uuid>.<ext>; only the bare filename
+    is saved to `users.photo` (clients rebuild the URL -- storing the full
+    path here made the UserOut photo validator reject the row on read).
     """
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(400, "File must be an image")
@@ -123,7 +124,7 @@ async def upload_my_photo(
     obj = db.query(User).filter(User.id == user.id).first()
     if not obj:
         raise HTTPException(404, "User not found")
-    obj.photo = f"/static/uploads/avatars/{fname}"
+    obj.photo = fname
     db.commit()
     db.refresh(obj)
     return obj

@@ -2432,7 +2432,7 @@ curl -fsS http://localhost:3000/api/health
 python3 scripts/scan_xss_sinks.py --check         # CI gate: 0 findings
 ```
 
-**828 test functions across 67 modules** (1120 executed cases passing, counting
+**838 test functions across 68 modules** (1120 executed cases passing, counting
 parametrised variants; 1122 are collected -- the 2 remaining are data-dependency
 skips with stated reasons, not silent failures), covering authentication, the
 RBAC matrix, route gating,
@@ -2441,6 +2441,9 @@ table rather than a hand-maintained list, so a newly added unguarded read fails
 immediately), permission-catalogue drift, tenancy isolation, CSP strictness and
 bundle eval-freedom, XSS sinks in the SPA, path traversal,
 document/letterhead rendering, background fit modes,
+backend performance (Server-Timing header, slow-request WARN/ERROR logging,
+tenant-asset cache policy and content-hash asset versioning, lazy PDF font
+registration, case-insensitive login email fallback),
 designer zoom geometry, wizards, backups and restore, data integrity,
 messaging, the denormalised sort-key invariant, and the structural integrity of
 the shipped documentation itself.
@@ -2924,7 +2927,7 @@ dogar-portal/
 │       ├── spa/                 # Compiled React SPA (USE_SPA=true)
 │       └── uploads/             # User uploads (persist + back up)
 ├── alembic/                     # Migrations
-├── tests/                       # 828 test functions
+├── tests/                       # 838 test functions
 ├── scripts/                     # Ops, migration, security, release tooling
 ├── docs/                        # Supplementary technical docs
 ├── data/                        # Databases (NOT shipped; back this up)
