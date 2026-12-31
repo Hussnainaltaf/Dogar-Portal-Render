@@ -3,12 +3,12 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
-from sqlalchemy import func
+from sqlalchemy import and_, false, func
 from sqlalchemy.orm import Session
 
 # Import the canonical display helper so all responses use the same format.
 from app.api.endpoints.demands import _get_prefix, display_file_number
-from app.core.permissions import require_permission
+from app.core.permissions import require_permission, user_has_permission
 from app.core.tenancy import get_tenant_db
 from app.core.workflow import AuditAction, AuditEntity
 from app.models import CandidateAssignment, Client, Demand, User
@@ -30,8 +30,9 @@ def _client_to_dict(c: Client):
 
 @router.get("/")
 def list_clients(db: Session = Depends(get_tenant_db), user: User = Depends(require_permission("clients:view")),
-                 q: Optional[str] = None, skip: int = 0, limit: int = 200,
+                 q: Optional[str] = None, status: Optional[str] = None, skip: int = 0, limit: int = 200,
                  compact: bool = False):
+    limit = min(limit, 500)  # hard cap; clamp for backward compat
     """List clients. ``compact=true`` returns only the fields a picker needs.
 
     PERF 2026-08-01: the Candidates and Demands screens both fetch
@@ -42,6 +43,8 @@ def list_clients(db: Session = Depends(get_tenant_db), user: User = Depends(requ
     Opt-in parameter, so existing callers are unaffected byte-for-byte.
     """
     query = db.query(Client)
+    if status:
+        query = query.filter(func.lower(Client.status) == status.strip().lower())
     if q:
         query = query.filter(Client.company_name.ilike(f"%{q}%"))
     total = query.count()
@@ -53,6 +56,8 @@ def list_clients(db: Session = Depends(get_tenant_db), user: User = Depends(requ
         # resolved to undefined. Only company_name is returned, which keeps the
         # existing frontend expression working unchanged.
         cq = db.query(Client.id, Client.company_name)
+        if status:
+            cq = cq.filter(func.lower(Client.status) == status.strip().lower())
         if q:
             cq = cq.filter(Client.company_name.ilike(f"%{q}%"))
         rows = cq.order_by(Client.id.desc()).offset(skip).limit(limit).all()
@@ -61,8 +66,22 @@ def list_clients(db: Session = Depends(get_tenant_db), user: User = Depends(requ
             "items": [{"id": r[0], "company_name": r[1]} for r in rows],
         }
 
-    rows = query.order_by(Client.id.desc()).offset(skip).limit(limit).all()
-    return {"total": total, "items": [_client_to_dict(c) for c in rows]}
+    # demands_count: grouped LEFT JOIN in page query (+0 queries, zero N+1).
+    # can_access_all_demands does not exist on deployed branch; agent role
+    # scoping mirrors list_demands (created_by_id), permission-gated.
+    if user_has_permission(user, db, "demands:view"):
+        join_cond = Demand.client_id == Client.id
+        if (getattr(user, "role", "") or "").strip().lower() == "agent":
+            join_cond = and_(join_cond, Demand.created_by_id == getattr(user, "id", None))
+    else:
+        join_cond = false()
+    rows = (query.with_entities(Client, func.count(Demand.id).label("demands_count"))
+            .outerjoin(Demand, join_cond).group_by(Client.id)
+            .order_by(Client.id.desc()).offset(skip).limit(limit).all())
+    items = []
+    for c, dc in rows:
+        d = _client_to_dict(c); d["demands_count"] = int(dc or 0); items.append(d)
+    return {"total": total, "items": items}
 
 
 # ---------------------------------------------------------------------------
@@ -290,7 +309,7 @@ def delete_statement(client_id: int, sid: int, db: Session = Depends(get_tenant_
 
 # ===== Demand files for this client =====
 @router.get("/{client_id}/demands")
-def list_client_demands(client_id: int, db: Session = Depends(get_tenant_db), user: User = Depends(require_permission("clients:view"))):
+def list_client_demands(client_id: int, skip: int = Query(0, ge=0, le=1_000_000), limit: Optional[int] = Query(None, ge=1, le=1000), db: Session = Depends(get_tenant_db), user: User = Depends(require_permission("clients:view"))):
     """
     Returns the demand-files list for a client, shaped for the
     `Demand Files` tab on the client detail page.
@@ -300,7 +319,12 @@ def list_client_demands(client_id: int, db: Session = Depends(get_tenant_db), us
     aggregated **visa count** (sum of trade quantities), plus envelope `{items,total}`
     for consistency with other list endpoints.
     """
-    rows = db.query(Demand).filter(Demand.client_id == client_id).order_by(Demand.id.desc()).all()
+    _dq = db.query(Demand).filter(Demand.client_id == client_id)
+    total_all = _dq.count() if limit is not None else None
+    _dq = _dq.order_by(Demand.id.desc())
+    if limit is not None:
+        _dq = _dq.offset(skip).limit(min(limit, 500))
+    rows = _dq.all()
     demand_ids = [d.id for d in rows]
 
     # Batch-load trade slot totals to avoid N+1 queries.
@@ -366,7 +390,7 @@ def list_client_demands(client_id: int, db: Session = Depends(get_tenant_db), us
             "url": f"/demands/{d.id}",
             "candidates_url": f"/candidates?demand_id={d.id}",
         })
-    return {"items": items, "total": len(items)}
+    return {"items": items, "total": total_all if total_all is not None else len(items)}
 
 
 # ===== Print: Official Client Statement (server-rendered, A4) =====

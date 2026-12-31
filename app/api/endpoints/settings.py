@@ -120,6 +120,8 @@ def get_general(db: Session = Depends(get_tenant_db), user: User = Depends(requi
     if not s:
         s = CompanySettings()
         db.add(s); db.commit(); db.refresh(s)
+    from app.core.company_settings_cache import invalidate_company_settings
+    invalidate_company_settings(db)
     return _to_dict(s)
 
 

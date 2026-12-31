@@ -22,6 +22,80 @@ from starlette.middleware.base import BaseHTTPMiddleware
 # async handlers and log formatters without manual threading.
 _trace_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("dtc_trace_id", default="")
 
+# Per-request Server-Timing split (tenant / db / total), durations only --
+# zero PII (no SQL text, parameters, tenant slug, or user identifiers).
+# The contextvar holds a *mutable* dict created by the outermost
+# TenantResolverMiddleware: BaseHTTPMiddleware runs downstream in a copied
+# context and sync endpoints run in a threadpool with a copied context, so
+# rebinding a plain float contextvar downstream would never be visible to
+# RequestLoggingMiddleware, whereas mutating this shared holder is.
+_timing_var: contextvars.ContextVar = contextvars.ContextVar("dtc_timing", default=None)
+
+
+def start_request_timing() -> dict:
+    """Create the per-request timing holder (called by TenantResolver)."""
+    holder = {"tenant_ms": 0.0, "db_ms": 0.0}
+    _timing_var.set(holder)
+    return holder
+
+
+def set_tenant_ms(duration_ms: float) -> None:
+    holder = _timing_var.get()
+    if holder is not None:
+        holder["tenant_ms"] = float(duration_ms)
+
+
+def get_request_timing() -> dict:
+    return _timing_var.get() or {"tenant_ms": 0.0, "db_ms": 0.0}
+
+
+def format_server_timing(total_ms: float) -> str:
+    """Render the Server-Timing header value (durations only, zero PII)."""
+    timing = get_request_timing()
+    return (
+        f"tenant;dur={round(timing['tenant_ms'], 2)}, "
+        f"db;dur={round(timing['db_ms'], 2)}, "
+        f"total;dur={round(total_ms, 2)}"
+    )
+
+
+def _before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+    # Durations only: statement/parameters are deliberately never read.
+    conn.info.setdefault("_dtc_query_start", []).append(time.perf_counter())
+
+
+def _after_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+    stack = conn.info.get("_dtc_query_start")
+    if not stack:
+        return
+    elapsed_ms = (time.perf_counter() - stack.pop()) * 1000
+    holder = _timing_var.get()
+    if holder is not None:
+        holder["db_ms"] += elapsed_ms
+
+
+def _handle_error(exception_context):
+    # Failed queries never fire after_cursor_execute; clear the stale
+    # timestamp stack so later queries are not mis-timed / leaked.
+    conn = getattr(exception_context, "connection", None)
+    if conn is not None:
+        try:
+            conn.info.pop("_dtc_query_start", None)
+        except Exception:
+            pass
+
+
+# Tenant engines are created dynamically per tenant (app/core/tenancy.py
+# _make_tenant_sessionmaker), so listen on the Engine *class*: every engine
+# (control, tenant, ad-hoc) is covered, and outside a request the holder is
+# absent so the listeners are a no-op.
+from sqlalchemy import event as _sa_event  # noqa: E402
+from sqlalchemy.engine import Engine as _SAEngine  # noqa: E402
+
+_sa_event.listen(_SAEngine, "before_cursor_execute", _before_cursor_execute)
+_sa_event.listen(_SAEngine, "after_cursor_execute", _after_cursor_execute)
+_sa_event.listen(_SAEngine, "handle_error", _handle_error)
+
 
 class JSONFormatter(logging.Formatter):
     """Emit logs as single-line JSON objects."""
@@ -77,6 +151,9 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         # Prefer the request_id from RequestIdMiddleware if it exists
         trace_id = getattr(request.state, "request_id", str(uuid.uuid4()))
         _trace_id_var.set(trace_id)
+        if _timing_var.get() is None:
+            # Standalone use without TenantResolverMiddleware outermost.
+            start_request_timing()
 
         tenant = ""
         user_id = None
@@ -95,6 +172,18 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
 
         response = await call_next(request)
         duration_ms = round((time.perf_counter() - start) * 1000, 2)
+        response.headers["Server-Timing"] = format_server_timing(duration_ms)
+        _slow = logging.getLogger("dtc.slow")
+        if duration_ms > 2000:
+            _slow.error(
+                "slow request %s %s status=%s duration_ms=%s",
+                request.method, request.url.path, response.status_code, duration_ms,
+            )
+        elif duration_ms > 500:
+            _slow.warning(
+                "slow request %s %s status=%s duration_ms=%s",
+                request.method, request.url.path, response.status_code, duration_ms,
+            )
 
         log = logging.getLogger("dtc.request")
         log.info(

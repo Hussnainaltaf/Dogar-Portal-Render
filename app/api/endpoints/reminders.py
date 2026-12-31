@@ -17,7 +17,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import desc
+from sqlalchemy import desc, func
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user
@@ -58,18 +58,19 @@ def list_reminders(
 @router.get("/summary")
 def reminder_summary(db: Session = Depends(get_tenant_db), user: User = Depends(get_current_user)):
     """Counts by kind + severity for dashboard bell."""
-    rows = (db.query(Reminder.kind, Reminder.severity)
+    rows = (db.query(Reminder.kind, Reminder.severity, func.count(Reminder.id))
             .filter(Reminder.is_dismissed == False)  # noqa: E712
+            .group_by(Reminder.kind, Reminder.severity)
             .all())
     by_kind = {}
     by_severity = {"critical": 0, "warning": 0, "info": 0}
-    for kind, sev in rows:
-        by_kind[kind] = by_kind.get(kind, 0) + 1
+    for kind, sev, n in rows:
+        by_kind[kind] = by_kind.get(kind, 0) + n
         if sev in by_severity:
-            by_severity[sev] += 1
-    unread = (db.query(Reminder)
+            by_severity[sev] += n
+    unread = (db.query(func.count(Reminder.id))
               .filter(Reminder.is_dismissed == False, Reminder.is_read == False)  # noqa: E712
-              .count())
+              .scalar() or 0)
     return {
         "total_active": sum(by_kind.values()),
         "unread":       unread,

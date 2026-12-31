@@ -377,14 +377,15 @@ class CsrfMiddleware(BaseHTTPMiddleware):
 # ---------------------------------------------------------------------------
 # PERFORMANCE MIDDLEWARE
 # ---------------------------------------------------------------------------
-# Gzip compression for everything > 500 bytes – cuts payloads ~70% for JSON lists
-app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
+# Gzip compression for everything >= 1024 bytes – cuts payloads ~70% for
+# JSON lists without spending CPU on small responses (Phase A #8).
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
 
 
 class CacheHeadersMiddleware(BaseHTTPMiddleware):
-    """Long-lived caching for /static/, no-cache for HTML pages,
-    short cache for read-only API endpoints (so the candidate/demand
-    list snaps back instantly on second visit).
+    """Long-lived caching for 2xx /static/, no-cache for HTML pages,
+    private/no-cache (revalidate-always) for read-only API endpoints,
+    and no-store for 401, health/ping, and non-2xx static/API responses.
 
     H-07: Also injects security response headers on every response to protect
     against clickjacking, XSS script injection, HTTPS downgrade, and Referer
@@ -393,7 +394,17 @@ class CacheHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         response = await call_next(request)
         path = request.url.path
-        if path.startswith("/static/spa/assets/"):
+        is_2xx = 200 <= response.status_code < 300
+        if response.status_code == 401 or path in ("/health", "/api/health", "/api/ping"):
+            # Auth failures and health/ping must never be cached by any
+            # intermediary or browser -- override, never setdefault
+            # (Phase A #8). This also covers a 503 health response.
+            response.headers["Cache-Control"] = "no-store"
+        elif path.startswith("/static/") and not is_2xx:
+            # Non-2xx static (404/403/500) must never be publicly cached:
+            # a cached 404 would keep a later-uploaded asset invisible.
+            response.headers["Cache-Control"] = "no-store"
+        elif path.startswith("/static/spa/assets/"):
             # Vite emits content-hashed filenames (e.g. index-d0h5K9PV.js), so
             # these bundles are safe to cache for a full year — a new build ships
             # new filenames. This makes repeat navigations effectively instant.
@@ -407,6 +418,10 @@ class CacheHeadersMiddleware(BaseHTTPMiddleware):
             # cache reuse the file while fresh but forces a conditional
             # re-check (ETag / Last-Modified) once it expires.
             response.headers.setdefault("Cache-Control", "public, max-age=86400, must-revalidate")
+        elif path.startswith("/api/") and not is_2xx:
+            # API errors/redirects (403/404/500/3xx) must never be cached;
+            # only 2xx API reads get the private policy below.
+            response.headers["Cache-Control"] = "no-store"
         elif path.startswith("/api/") and request.method == "GET":
             # Authenticated API reads must ALWAYS be revalidated.
             #
@@ -952,6 +967,7 @@ from datetime import UTC
 _PROCESS_START_TIME = datetime.now(UTC)
 
 
+@app.get("/health")
 @app.get("/api/health")
 def health():
     """Comprehensive health endpoint: status, version, DB connectivity, uptime.
@@ -992,6 +1008,14 @@ def health():
             "db": db_status,
             "password_reset": password_reset,
             "uptime_seconds": uptime_seconds,
+            # Deployed commit for operator verification (Phase A #8);
+            # Render sets RENDER_GIT_COMMIT, GIT_SHA is the manual
+            # override. Read per-request, never a guessed value.
+            "commit_sha": (
+                (os.getenv("RENDER_GIT_COMMIT") or "").strip()
+                or (os.getenv("GIT_SHA") or "").strip()
+                or "unknown"
+            ),
         }
     )
 

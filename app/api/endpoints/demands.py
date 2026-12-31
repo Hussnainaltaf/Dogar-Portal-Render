@@ -93,9 +93,10 @@ _PREFIX_DEFAULT = ""
 
 
 def _get_prefix(db: Session) -> str:
-    settings = db.query(CompanySettings).first()
-    if settings and settings.file_prefix:
-        p = settings.file_prefix.strip()
+    from app.core.company_settings_cache import get_company_settings_dict
+    settings = get_company_settings_dict(db, CompanySettings)
+    if settings and settings.get("file_prefix"):
+        p = settings["file_prefix"].strip()
         if not p:
             return _PREFIX_DEFAULT
         # Ensure trailing separator
@@ -230,8 +231,10 @@ def get_next_file_number(
 
 @router.get("/")
 def list_demands(request: Request, db: Session = Depends(get_tenant_db), user: User = Depends(require_permission("demands:view")),
-                 q: Optional[str] = None, skip: int = 0, limit: int = 200,
+                 q: Optional[str] = None, status: Optional[str] = None, client_id: Optional[int] = None,
+                 skip: int = 0, limit: int = 200,
                  compact: bool = False):
+    limit = min(limit, 500)  # hard cap; clamp for backward compat
     """List demands. ``compact=true`` returns only picker fields.
 
     PERF 2026-08-01: the Candidates and Demands screens populate filter
@@ -253,7 +256,7 @@ def list_demands(request: Request, db: Session = Depends(get_tenant_db), user: U
     cache = get_cache()
     # `compact` is part of the cache key: without it a compact response could be
     # served to a caller that asked for the full shape, and vice versa.
-    _cache_key = make_key("demands", f"{_tenant_key}:{user.id}", q=q, skip=skip,
+    _cache_key = make_key("demands", f"{_tenant_key}:{user.id}", q=q, status=(status.strip().lower() if status else None), client_id=client_id, skip=skip,
                           limit=limit, compact=compact)
     _cached = cache.get(_cache_key)
     if _cached is not None:
@@ -266,6 +269,10 @@ def list_demands(request: Request, db: Session = Depends(get_tenant_db), user: U
         cq = db.query(Demand.id, Demand.file_number)
         if user.role == "agent":
             cq = cq.filter(Demand.created_by_id == user.id)
+        if status:
+            cq = cq.filter(func.lower(Demand.status) == status.strip().lower())
+        if client_id is not None:
+            cq = cq.filter(Demand.client_id == client_id)
         if q:
             cq = cq.filter(
                 (Demand.file_number.ilike(f"%{q}%"))
@@ -290,6 +297,10 @@ def list_demands(request: Request, db: Session = Depends(get_tenant_db), user: U
 
     if user.role == "agent":
         query = query.filter(Demand.created_by_id == user.id)
+    if status:
+        query = query.filter(func.lower(Demand.status) == status.strip().lower())
+    if client_id is not None:
+        query = query.filter(Demand.client_id == client_id)
 
     if q:
         query = query.filter(
@@ -568,11 +579,15 @@ def list_trades(demand_id: int, db: Session = Depends(get_tenant_db), user: User
     status_classes. This is what the demand_detail Trades tab renders.
     """
     rows = db.query(JobCategory).filter(JobCategory.demand_id == demand_id).all()
+    _by_jc: dict[int, list] = {jc.id: [] for jc in rows}
+    if rows:
+        for _a, _c in (db.query(CandidateAssignment, Candidate).join(
+            Candidate, Candidate.id == CandidateAssignment.candidate_id
+        ).filter(CandidateAssignment.job_category_id.in_(list(_by_jc))).all()):
+            _by_jc[_a.job_category_id].append((_a, _c))
     items = []
     for jc in rows:
-        assignments = db.query(CandidateAssignment, Candidate).join(
-            Candidate, Candidate.id == CandidateAssignment.candidate_id
-        ).filter(CandidateAssignment.job_category_id == jc.id).all()
+        assignments = _by_jc.get(jc.id, [])
         cand_list = []
         for (a, c) in assignments:
             canonical = normalize_stage(a.status or c.status)

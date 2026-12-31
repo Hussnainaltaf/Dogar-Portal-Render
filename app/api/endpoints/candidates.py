@@ -317,6 +317,7 @@ def list_candidates(
       - `location`     : search city/district/province/address/birthplace
       - `skill`        : search profession/trade
     """
+    limit = min(limit, 500)  # hard cap; clamp for backward compat
     query = db.query(Candidate)
 
     if user.role == "agent":

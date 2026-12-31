@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from html import escape as html_escape
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -123,14 +124,14 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         )
 
     # Resolve the login identifier -- username takes priority, email is the fallback
-    identifier = (payload.username or "").strip() or (payload.email or "").strip()
+    identifier = ((payload.username or "").strip() or (payload.email or "").strip()).lower()
     if not identifier:
         raise HTTPException(status_code=400, detail="Username or email is required")
 
     # Try username first, then email
     user = (
-        db.query(User).filter(User.username == identifier).first()
-        or db.query(User).filter(User.email == identifier).first()
+        db.query(User).filter(func.lower(User.username) == identifier).first()
+        or db.query(User).filter(func.lower(User.email) == identifier).first()
     )
 
     def record(status: str):

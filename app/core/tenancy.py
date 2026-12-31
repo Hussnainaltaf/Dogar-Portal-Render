@@ -42,7 +42,8 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass, field, replace
 from typing import Mapping, Optional
 
 from fastapi import HTTPException, Request
@@ -51,6 +52,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.core.config import anchor_project_path, settings
+from app.core.logging import format_server_timing, set_tenant_ms, start_request_timing
 from app.db.session import SessionLocal as ControlSessionLocal
 
 log = logging.getLogger("dtc.tenancy")
@@ -393,7 +395,95 @@ def resolve_tenant_by_slug(slug: str) -> Optional[ResolvedTenant]:
         db.close()
 
 
+# ---------------------------------------------------------------------------
+# Short-TTL in-process host -> tenant cache (Phase A #7, adapted to the
+# deployed custom_domain resolver). Keyed by normalised host ONLY, so a
+# tenant snapshot can never be returned for a different host (isolation).
+# Invalidation: TTL expiry (60s positive / 30s negative) bounds how long a
+# deactivation or custom_domain change can lag; invalidate_tenant_cache()
+# is provided for tenant create/update/delete callers to drop entries
+# immediately. TenantDatabaseMissing is never cached (it propagates).
+# ---------------------------------------------------------------------------
+_TENANT_TTL = 60.0          # positive entries
+_TENANT_NEG_TTL = 30.0      # unknown-host entries
+_TENANT_CACHE_MAX = 1024
+_tenant_cache: dict = {}    # normalized_host -> (expires_at, tenant_or_None)
+_tenant_lock = threading.Lock()
+_FAST_PATHS = ("/static/", "/favicon.ico", "/health", "/api/health", "/api/ping")
+# Tenant-uploaded media INSIDE /static/ must NOT fast-path (tenant=None
+# would break isolation): UPLOAD_DIR=app/static/uploads (photos/avatars/
+# generated_pdfs) + pdf_backgrounds/tpl_* template backgrounds.
+# Tenant logos/letterheads live outside /static/ (data/tenants/<slug>/
+# served at /tenant-assets/), which is not a fast path either.
+_TENANT_MEDIA_PREFIXES = ("/static/uploads/", "/static/pdf_backgrounds/tpl_")
+
+
+def _normalize_host(host: str) -> str:
+    h = (host or "").strip().lower()
+    if h.startswith("["):            # IPv6 literal [::1]:8000
+        end = h.find("]")
+        return h[: end + 1] if end != -1 else h
+    return h.split(":")[0].rstrip(".")
+
+
+def _is_fast_path(path: str) -> bool:
+    if path.lower().startswith(_TENANT_MEDIA_PREFIXES):
+        return False
+    return any(path == p or (p.endswith("/") and path.startswith(p)) for p in _FAST_PATHS)
+
+
+def cached_resolve(host, resolver):
+    """Short-TTL host->tenant cache around the uncached resolver.
+
+    The resolver is called with the NORMALISED host (not the raw header)
+    so the cached value always corresponds to the cache key -- e.g. a
+    trailing-dot or upper-case Host cannot poison the entry for the
+    clean host with a custom_domain miss. The resolver runs outside the
+    lock; concurrent misses for one host may duplicate a lookup, which
+    is harmless.
+    """
+    key = _normalize_host(host)
+    now = time.monotonic()
+    with _tenant_lock:
+        hit = _tenant_cache.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+    tenant = resolver(key)  # existing DB query (custom_domain/subdomain)
+    ttl = _TENANT_TTL if tenant is not None else _TENANT_NEG_TTL
+    with _tenant_lock:
+        now = time.monotonic()
+        # Prune expired on write; cap size so arbitrary Host headers
+        # cannot grow RAM unboundedly (oldest entries evicted first).
+        for k in [k for k, v in _tenant_cache.items() if v[0] <= now]:
+            del _tenant_cache[k]
+        while len(_tenant_cache) >= _TENANT_CACHE_MAX:
+            _tenant_cache.pop(next(iter(_tenant_cache)), None)
+        _tenant_cache[key] = (now + ttl, tenant)
+    return tenant
+
+
+def invalidate_tenant_cache(host=None):
+    with _tenant_lock:
+        if host is None:
+            _tenant_cache.clear()
+        else:
+            _tenant_cache.pop(_normalize_host(host), None)
+
+
 def resolve_tenant_from_host(host: str) -> Optional[ResolvedTenant]:
+    """Cached wrapper around :func:`_resolve_tenant_from_host_uncached`."""
+    if not host:
+        return None
+    tenant = cached_resolve(host, _resolve_tenant_from_host_uncached)
+    if tenant is None:
+        return None
+    # Hand out a copy: the cached snapshot is shared across requests and
+    # its `features` dict is mutable even though the dataclass is frozen,
+    # so a downstream mutation must not poison later requests.
+    return replace(tenant, features=dict(tenant.features or {}))
+
+
+def _resolve_tenant_from_host_uncached(host: str) -> Optional[ResolvedTenant]:
     """Look up the active tenant matching the request host.
 
     Resolution order (2026-07-04 custom-domain audit):
@@ -477,11 +567,35 @@ class TenantResolverMiddleware(BaseHTTPMiddleware):
     """
 
     async def dispatch(self, request, call_next):
+        # Outermost app middleware (TrustedHostMiddleware, the Host
+        # allowlist, is added after this in app/main.py and therefore
+        # runs BEFORE it): create the Server-Timing holder here so the
+        # tenant segment and downstream db accumulation share one holder.
+        _tenant_start = time.perf_counter()
+        start_request_timing()
         host = request.headers.get("host", "")
         tenant_base = ""
+        raw_path = request.scope.get("path", "") or request.url.path
+        # --- 0. Fast-path: public static/health/ping ---------------------
+        # These serve no tenant data, so skip ControlSessionLocal entirely
+        # (the Host allowlist above has already run). Tenant media inside
+        # /static/ (uploads/, pdf_backgrounds/tpl_*) is excluded by
+        # _is_fast_path and keeps full resolution, as does every other
+        # path -- including /t/<slug>/... copies, whose raw path never
+        # matches a fast path, so path-mode isolation is unchanged.
+        if _is_fast_path(raw_path):
+            request.state.tenant = None
+            request.state.tenant_base = ""
+            request.state.tenant_host = host
+            try:
+                from app.core.branding_contract import current_tenant
+                current_tenant.set(None)
+            except Exception:  # noqa: BLE001
+                log.debug("could not publish tenant to the branding contextvar", exc_info=True)
+            set_tenant_ms((time.perf_counter() - _tenant_start) * 1000)
+            return await call_next(request)
         try:
             # --- 1. Path-based tenant mode: /t/<slug>/... -------------------
-            raw_path = request.scope.get("path", "") or request.url.path
             slug = None
             if raw_path == "/t" or raw_path.startswith("/t/"):
                 remainder = raw_path[len("/t"):]            # "" or "/<slug>/..."
@@ -505,9 +619,15 @@ class TenantResolverMiddleware(BaseHTTPMiddleware):
                         request.state.tenant = None
                         request.state.tenant_base = ""
                         request.state.tenant_host = host
+                        # Early return bypasses RequestLoggingMiddleware
+                        # (inside this middleware), so stamp Server-Timing
+                        # here; total == tenant segment for this response.
+                        _elapsed_ms = (time.perf_counter() - _tenant_start) * 1000
+                        set_tenant_ms(_elapsed_ms)
                         return JSONResponse(
                             status_code=404,
                             content={"detail": f"Portal copy '{slug}' not found or not active."},
+                            headers={"Server-Timing": format_server_timing(_elapsed_ms)},
                         )
             # --- 2. Host-based tenant mode (production) ---------------------
             if not tenant_base:
@@ -518,6 +638,8 @@ class TenantResolverMiddleware(BaseHTTPMiddleware):
             # Hard-fail: a tenant was matched but its DB file is gone. Refuse
             # the request rather than silently serving control-DB data.
             from starlette.responses import JSONResponse
+            _elapsed_ms = (time.perf_counter() - _tenant_start) * 1000
+            set_tenant_ms(_elapsed_ms)
             return JSONResponse(
                 status_code=503,
                 content={
@@ -527,6 +649,7 @@ class TenantResolverMiddleware(BaseHTTPMiddleware):
                     ),
                     "tenant": exc.slug,
                 },
+                headers={"Server-Timing": format_server_timing(_elapsed_ms)},
             )
         request.state.tenant_base = tenant_base
         request.state.tenant_host = host
@@ -560,6 +683,7 @@ class TenantResolverMiddleware(BaseHTTPMiddleware):
         except Exception:  # noqa: BLE001
             # A branding import failure must never take down request routing.
             log.debug("could not publish tenant to the branding contextvar", exc_info=True)
+        set_tenant_ms((time.perf_counter() - _tenant_start) * 1000)
         return await call_next(request)
 
 
