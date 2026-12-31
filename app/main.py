@@ -127,6 +127,11 @@ def _on_startup():
     import logging
     log = logging.getLogger("dtc.startup")
     log.info("=== STARTUP DIAGNOSTICS ===")
+    try:
+        from app.core.logo_assets import ensure_logo_assets
+        ensure_logo_assets()
+    except Exception:
+        pass
     log.info("Working directory: %s", os.getcwd())
 
     # ------------------------------------------------------------------
