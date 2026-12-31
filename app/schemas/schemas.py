@@ -21,6 +21,16 @@ def _normalize_photo(v: Optional[str]) -> Optional[str]:
     v = v.strip()
     if v == "":
         return ""
+    # The avatar upload endpoint stores "/static/uploads/avatars/<file>".
+    # Accept exactly that server-generated shape (safe bare filename only);
+    # rejecting it made POST /users/me/photo 500 on response serialization
+    # after the DB commit had already succeeded.
+    _avatar_prefix = "/static/uploads/avatars/"
+    if v.startswith(_avatar_prefix):
+        base = v[len(_avatar_prefix):]
+        if base and "/" not in base and "\\" not in base and ".." not in base and _SAFE_PHOTO_RE.match(base):
+            return v
+        raise ValueError("photo contains invalid characters")
     # Reject external/data/script URLs and absolute paths outright.
     lowered = v.lower()
     if (
