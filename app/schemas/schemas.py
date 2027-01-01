@@ -137,6 +137,22 @@ class PasswordChange(BaseModel):
 class UserOut(UserBase):
     id: int
     created_at: datetime
+
+    # Output-side tolerance: legacy rows (written by an older upload route)
+    # may hold a server-relative path such as
+    # "/static/uploads/avatars/1_ab12cd34.jpg". Reduce those to the bare
+    # filename instead of failing response validation, so one legacy row
+    # can never 500 every user read. Request schemas (UserUpdate /
+    # ProfileUpdate) stay strict.
+    @field_validator("photo", mode="before")
+    @classmethod
+    def _v_photo_out(cls, v):
+        if isinstance(v, str):
+            s = v.strip()
+            if s.startswith("/static/uploads/avatars/"):
+                return os.path.basename(s)
+        return v
+
     class Config:
         from_attributes = True
 
