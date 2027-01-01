@@ -2427,13 +2427,13 @@ curl -fsS http://localhost:3000/api/health
 ## 14. Testing & Quality Gates
 
 ```bash
-./venv/bin/python -m pytest -q                    # 1120 tests
+./venv/bin/python -m pytest -q                    # 1119 tests
 ./venv/bin/python -m pytest tests/test_xss_sinks.py -q
 python3 scripts/scan_xss_sinks.py --check         # CI gate: 0 findings
 ```
 
-**828 test functions across 67 modules** (1120 executed cases passing, counting
-parametrised variants; 1122 are collected -- the 2 remaining are data-dependency
+**835 test functions across 69 modules** (1119 executed cases passing, counting
+parametrised variants; 1140 are collected -- the 21 remaining are data-dependency
 skips with stated reasons, not silent failures), covering authentication, the
 RBAC matrix, route gating,
 an **anonymous sweep of every parameter-free GET route** (walks the live route
@@ -2924,7 +2924,7 @@ dogar-portal/
 │       ├── spa/                 # Compiled React SPA (USE_SPA=true)
 │       └── uploads/             # User uploads (persist + back up)
 ├── alembic/                     # Migrations
-├── tests/                       # 828 test functions
+├── tests/                       # 835 test functions
 ├── scripts/                     # Ops, migration, security, release tooling
 ├── docs/                        # Supplementary technical docs
 ├── data/                        # Databases (NOT shipped; back this up)

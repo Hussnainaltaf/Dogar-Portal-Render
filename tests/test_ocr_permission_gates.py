@@ -35,11 +35,10 @@ def _make_noperm_headers(client: TestClient) -> dict:
             db.commit()
             db.refresh(role)
         email = f"noperm_{uuid.uuid4().hex[:8]}@test.local"
-        password = "NoPermPass123!"
         user = User(
             name="No Perm",
             email=email,
-            password_hash=hash_password(password),
+            password_hash=hash_password("NoPermPass123!"),
             role="noperm_audit",
             is_active=True,
         )
@@ -47,7 +46,7 @@ def _make_noperm_headers(client: TestClient) -> dict:
         db.commit()
     finally:
         db.close()
-    r = client.post("/api/auth/login", json={"username": email, "password": password})
+    r = client.post("/api/auth/login", json={"username": email, "password": "NoPermPass123!"})
     assert r.status_code == 200, f"noperm login failed: {r.status_code} {r.text}"
     # v1.0.12: the access token is delivered only via the HttpOnly cookie
     # (never in the JSON body). The shared TestClient keeps cookies, so no
