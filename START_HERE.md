@@ -1,7 +1,7 @@
 # Dogar Trading Corporation Portal — deployment package
 
-Built from the current audited `main` workspace. Backend suite **1120 passed / 0 failed**
-(1113 collected; 2 skipped, both for stated data-dependency reasons, not failures:
+Built from the current audited `main` workspace. Backend suite **1119 passed / 0 failed**
+ (1140 collected; 21 skipped, all for stated environment/data-dependency reasons, not failures:
 `test_fresh_install_geometry` skips its snapshot-staleness check because the local
 `data/` database was written after the shipped geometry snapshot was committed, so a
 mismatch could not distinguish a stale snapshot from locally edited template geometry;

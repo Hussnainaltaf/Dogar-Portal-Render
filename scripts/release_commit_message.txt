@@ -90,7 +90,7 @@ Zero-exception CSP for standalone documents (2026-08-04)
   measurements, and the CSSOM exemption that bounds what hoisting can cover.
 
 Quality gates
-  1120 automated tests passing, ruff clean. (1122 are collected; the 2 skips are
+  1119 automated tests passing, ruff clean. (1140 are collected; the 21 skips are
   data-dependency skips with stated reasons, not silent failures: the geometry
   snapshot-staleness check skips when the untracked local data/ DB has been
   written since the snapshot was committed -- a mismatch there cannot tell a

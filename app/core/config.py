@@ -79,6 +79,93 @@ log = logging.getLogger("dtc.config")
 
 SQLITE_URL = "sqlite:///./data/dogar_trading.db"
 
+
+def parse_host_allowlist(value: str) -> list[str]:
+    """Parse ALLOWED_HOSTS / OPENAI_ALLOWED_HOSTS into normalised entries."""
+    out = []
+    for part in str(value or "").split(","):
+        host = part.strip().lower().rstrip(".")
+        if "://" in host:
+            host = host.split("://", 1)[1]
+        host = host.split("/", 1)[0].split(":", 1)[0] if not host.startswith("*.") else "*." + host[2:].split("/", 1)[0].split(":", 1)[0]
+        if host and host not in out:
+            out.append(host)
+    return out
+
+
+def host_matches_allowlist(host: str, entries) -> bool:
+    host = (host or "").strip().lower().split(":", 1)[0].rstrip(".")
+    if not host:
+        return False
+    for entry in entries or []:
+        entry = str(entry).strip().lower().rstrip(".")
+        if entry.startswith("*."):
+            suffix = entry[1:]  # ".example.com"
+            if host.endswith(suffix) and host != entry[2:]:
+                return True
+        elif entry.startswith("."):
+            if host.endswith(entry):
+                return True
+        elif host == entry:
+            return True
+    return False
+
+
+def validate_llm_base_url(base_url: str, allowed_hosts: str = "api.openai.com",
+                          *, production: bool = False) -> str:
+    """Return the normalised LLM base URL or raise ValueError.
+
+    Empty means the provider default (https://api.openai.com). A configured
+    URL must be HTTPS (plain HTTP only for an explicitly allowlisted
+    localhost in non-production), carry no credentials/fragment, and its
+    host must be on the allowlist -- identity PII must never be sent to an
+    arbitrary or plaintext endpoint because of a config typo.
+    Ported from the fe105ff (v1.0.13) audit remediation P0-7.
+    """
+    from urllib.parse import urlparse
+
+    raw = (base_url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in {"https", "http"} or not host:
+        raise ValueError("OPENAI_BASE_URL must be an https URL with a host")
+    if parsed.username or parsed.password or parsed.fragment:
+        raise ValueError("OPENAI_BASE_URL must not contain credentials or a fragment")
+    entries = parse_host_allowlist(allowed_hosts)
+    if not entries:
+        raise ValueError("OPENAI_ALLOWED_HOSTS must not be empty when OPENAI_BASE_URL is set")
+    if not host_matches_allowlist(host, entries):
+        raise ValueError("OPENAI_BASE_URL host is not in OPENAI_ALLOWED_HOSTS")
+    if parsed.scheme != "https":
+        if production or host not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("OPENAI_BASE_URL must use https")
+    return raw.rstrip("/")
+
+
+def validate_public_base_url(base_url: str, *, production: bool = False) -> str:
+    """Return normalised PUBLIC_BASE_URL or raise ValueError ('' if unset).
+
+    Ported from the fe105ff (v1.0.13) audit remediation P0-8: password-reset
+    links must be built from this canonical value, never from a
+    client-supplied Host header.
+    """
+    from urllib.parse import urlparse
+
+    raw = (base_url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in {"https", "http"} or not host:
+        raise ValueError("PUBLIC_BASE_URL must be an absolute http(s) URL with a host")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("PUBLIC_BASE_URL must not contain credentials, query or fragment")
+    if parsed.scheme != "https" and (production or host not in {"localhost", "127.0.0.1", "::1"}):
+        raise ValueError("PUBLIC_BASE_URL must use https")
+    return raw
+
 # Values we MUST refuse in production -- these have appeared in the
 # public repo / docs at some point so anyone could try them.
 _FORBIDDEN_SECRETS = {
@@ -205,6 +292,14 @@ class Settings(BaseSettings):
     # Set this when the app sits behind a reverse proxy that rewrites Host headers.
     # Example: APP_BASE_URL=https://portal.dogartrading.com
     APP_BASE_URL: str = ""
+    # Canonical public base URL for password-reset links (fe105ff P0-8 port).
+    # When set, reset links are built ONLY from this value (validated https,
+    # no credentials/query/fragment) -- never from the request Host header.
+    # PUBLIC_BASE_URL takes precedence over the legacy APP_BASE_URL fallback.
+    PUBLIC_BASE_URL: str = ""
+    # LLM egress allowlist (fe105ff P0-7 port): hosts the configured
+    # OPENAI_BASE_URL may point at. Default is the OpenAI API host only.
+    OPENAI_ALLOWED_HOSTS: str = "api.openai.com"
     # Runtime mode -- controls strictness of the security guardrails.
     # Allowed: "development", "staging", "production"
     ENV: str = "development"
@@ -346,6 +441,28 @@ class Settings(BaseSettings):
                 "limiting and login lockout and leaks the JWT in the response "
                 "body. Unset TESTING before deploying."
             )
+
+        # --- Canonical public base URL + LLM egress (fe105ff P0-7/P0-8 port) ---
+        # A malformed PUBLIC_BASE_URL / OPENAI_BASE_URL must surface loudly at
+        # boot (soft problem: hard-fail in production, ERROR-log otherwise)
+        # rather than silently producing poisonable reset links or sending
+        # identity PII to an unapproved endpoint. Unset values stay valid:
+        # reset links then fall back to APP_BASE_URL, then to an
+        # allowlisted request Host (see auth._reset_base_url).
+        try:
+            validate_public_base_url(self.PUBLIC_BASE_URL, production=is_prod)
+        except ValueError as exc:
+            soft_problems.append(f"PUBLIC_BASE_URL is invalid: {exc}")
+        _openai_base = _os.environ.get("OPENAI_BASE_URL", "").strip()
+        if _openai_base:
+            try:
+                validate_llm_base_url(
+                    _openai_base,
+                    getattr(self, "OPENAI_ALLOWED_HOSTS", "api.openai.com"),
+                    production=is_prod,
+                )
+            except ValueError as exc:
+                soft_problems.append(f"OPENAI_BASE_URL is invalid: {exc}")
 
         # --- SMTP / password-reset delivery (audit LOW, 2026-07-26) ---
         # Not a security flaw: /api/auth/forgot-password deliberately fails
